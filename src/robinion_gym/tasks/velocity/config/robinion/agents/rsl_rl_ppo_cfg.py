@@ -5,7 +5,14 @@
 
 from isaaclab.utils import configclass
 
-from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
+from isaaclab_rl.rsl_rl import (
+    RslRlMLPModelCfg,
+    RslRlOnPolicyRunnerCfg,
+    RslRlPpoAlgorithmCfg,
+    RslRlSymmetryCfg,
+)
+
+from robinion_gym.tasks.velocity.mdp.symmetry import compute_symmetric_states
 
 
 @configclass
@@ -59,4 +66,12 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
         lam=0.95,
         desired_kl=0.01,
         max_grad_norm=1.0,
+        # The task is left-right symmetric, but PPO does not know that. With a fixed seed and an
+        # exactly symmetric reset it can settle into a stable asymmetric gait, which shows up as
+        # a persistent sideways drift while walking straight. Training on the original and
+        # mirrored samples removes that spurious degree of freedom.
+        symmetry_cfg=RslRlSymmetryCfg(
+            use_data_augmentation=True,
+            data_augmentation_func=compute_symmetric_states,
+        ),
     )

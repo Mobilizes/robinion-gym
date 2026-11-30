@@ -35,6 +35,17 @@ gym.register(
 )
 
 gym.register(
+    id="RobinionGym-Velocity-Robinion-FullRange",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": "robinion_gym.tasks.velocity.velocity_env_cfg:RobinionFullRangeEnvCfg",
+        "default_agent": "rsl_rl",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
+
+gym.register(
     id="RobinionGym-Velocity-Robinion-PushRecovery",
     entry_point="isaaclab.envs:ManagerBasedRLEnv",
     disable_env_checker=True,

@@ -10,6 +10,8 @@ __all__ = [
     "UniformLevelVelocityCommand",
     "UniformLevelVelocityCommandCfg",
     # custom observations
+    "base_lin_pos",
+    "base_ang_pos",
     "gait_phase",
     # custom events
     "reset_non_finite_envs",
@@ -30,6 +32,10 @@ __all__ = [
     "base_height_l1",
     "base_rp_l1",
     "stand_still_drift",
+    "straight_line_drift",
+    "straight_line_yaw_drift",
+    "commanded_speed_tracking",
+    "base_position_drift_l1",
     "stand_init_pose_l1",
     "stand_feet_air",
     "feet_gait",
@@ -65,21 +71,23 @@ from .events import (
     randomize_foot_contact,
     reset_non_finite_envs,
 )
-from .observations import gait_phase
+from .observations import base_ang_pos, base_lin_pos, gait_phase
 from .rewards import (
     arm_swing_gait,
     base_height_l1,
+    base_position_drift_l1,
     base_rp_l1,
+    commanded_speed_tracking,
     feet_ahead_of_base,
     feet_clearance,
     feet_distance,
     feet_flat,
     feet_flat_contact,
     feet_gait,
+    feet_slide_gated,
     feet_stance,
     feet_step_length,
     feet_yaw_diff,
-    feet_slide_gated,
     feet_yaw_l1,
     feet_yaw_mean,
     joint_deviation_l1_gated,
@@ -89,5 +97,7 @@ from .rewards import (
     stand_feet_air,
     stand_init_pose_l1,
     stand_still_drift,
+    straight_line_drift,
+    straight_line_yaw_drift,
 )
 from .terminations import leg_leg_contact

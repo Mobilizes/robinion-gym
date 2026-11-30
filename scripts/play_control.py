@@ -26,13 +26,17 @@ deadzone. Releasing an axis snaps it to zero so the robot stops immediately inst
 the filter tail. Pass ``--command-smoothing 0`` to send every input change to the policy
 immediately. Keyboard state is tracked from key events and cleared when the Kit window loses focus,
 so a key released in another window cannot leave the robot walking. Input is not gated on window
-focus, which keeps keyboard control working through remote-desktop and livestream clients.
+focus, which keeps keyboard control working through remote-desktop and livestream clients. The
+script pumps the Kit window event queue every 200 Hz control step instead of waiting for the next
+rendered frame, so key and gamepad changes do not inherit the 50 Hz render cadence. Pass
+``--no-input-pump`` to restore render-cadence input if the extra pump interferes with Kit UI.
 
 The playback loop prints the left-right foot separation every ``--feet-print-interval`` seconds:
 the signed lateral distance in the base heading frame, the full 3D distance, and the vertical
 difference between the feet. Set the interval to 0 to disable the printout. Pass ``--debug-input``
-to print the polled keyboard state, normalized input, target, and filtered command every 0.1 s;
-use it to check whether both keys of a combination reach Kit.
+to print the polled keyboard state, normalized input, target, filtered command, and the loop's
+real-time ratio every 0.1 s; use it to check whether both keys of a combination reach Kit and
+whether playback is running at wall-clock speed.
 
 The manual shove applies a horizontal force to the robot for a short duration, with the
 direction fixed relative to the robot heading when the key/button is pressed. A red arrow
@@ -108,8 +112,10 @@ class KeyboardGamepadInput:
     tracked state is cleared when the Kit window loses focus, which prevents a key whose key-up was
     delivered to another window from staying latched down. Input is intentionally not gated on
     window focus: remote-desktop and livestream clients deliver key events even when the server-side
-    window never reports OS focus. Gamepad state is polled. Keyboard and gamepad contributions are
-    summed and clamped, which allows using both devices at the same time.
+    window never reports OS focus. Gamepad state is polled. The window event queue is pumped from
+    ``advance`` rather than left to Kit's render loop, which keeps input latency tied to the
+    control period instead of the render period. Keyboard and gamepad contributions are summed and
+    clamped, which allows using both devices at the same time.
     """
 
     _KEYBOARD_BINDINGS = {
@@ -127,13 +133,15 @@ class KeyboardGamepadInput:
         "reset": "R",
     }
 
-    def __init__(self, mode: str, deadzone: float, keyboard_gain: float):
+    def __init__(self, mode: str, deadzone: float, keyboard_gain: float, pump_events: bool = True):
         """Create the input source.
 
         Args:
             mode: ``"keyboard"``, ``"gamepad"``, or ``"both"``.
             deadzone: Radial deadzone applied to the gamepad sticks.
             keyboard_gain: Scale factor applied to keyboard axes.
+            pump_events: Drain the window event queue on every control step instead of
+                waiting for the next rendered frame.
         """
         import carb.input
         import omni.appwindow
@@ -146,6 +154,18 @@ class KeyboardGamepadInput:
                 "No Isaac Sim application window is available. Keyboard and gamepad input need "
                 "the Kit window; run with '--viz kit' and without '--headless'."
             )
+
+        # Kit drains the window event queue from app.update(), which only runs on render
+        # frames. Pump the windowing layer from the control loop so input does not wait for
+        # the next rendered frame. This is non-blocking and must stay on the main thread.
+        self._windowing = None
+        if pump_events:
+            try:
+                import carb.windowing
+
+                self._windowing = carb.windowing.acquire_windowing_interface()
+            except Exception as exc:
+                print(f"[WARN] Low-latency input pump unavailable: {exc}", flush=True)
 
         self._mode = mode
         self._deadzone = max(0.0, min(deadzone, 0.95))
@@ -193,6 +213,26 @@ class KeyboardGamepadInput:
             self._keys_down.discard(event.input)
         # Let Kit continue processing the event.
         return True
+
+    def _pump_window_events(self) -> None:
+        """Drain pending window events without waiting for the next rendered frame.
+
+        Kit processes the window event queue in ``app.update()``, which the environment only
+        calls when ``sim.render_interval`` elapses. With the default 400 Hz physics and a render
+        interval of 8, that leaves key presses and gamepad state waiting up to 20 ms before the
+        200 Hz control loop sees them. Polling the windowing layer here makes the change visible
+        on the next 5 ms policy step. Both calls are non-blocking and only touch the queue; the
+        simulation itself still advances at its normal rate.
+        """
+        if self._windowing is None:
+            return
+        try:
+            self._windowing.poll_events()
+            self._windowing.update_input_devices()
+            self._input.distribute_buffered_events()
+        except Exception as exc:
+            self._windowing = None
+            print(f"[WARN] Low-latency input pump disabled: {exc}", flush=True)
 
     def _refresh_gamepad(self) -> None:
         """Look up the first connected gamepad."""
@@ -308,6 +348,7 @@ class KeyboardGamepadInput:
 
     def advance(self) -> InputState:
         """Read the devices and return one normalized command frame."""
+        self._pump_window_events()
         self._update_keyboard_focus()
         if self._gamepad is None and self._mode in ("gamepad", "both"):
             self._refresh_gamepad()
@@ -351,7 +392,8 @@ class KeyboardGamepadInput:
                 f"raw={','.join(raw) if raw else '-'}"
             )
         gamepad = self._gamepad_name if self._gamepad is not None else "none"
-        return f"keyboard({keyboard}) gamepad({gamepad})"
+        pump = "on" if self._windowing is not None else "off"
+        return f"keyboard({keyboard}) gamepad({gamepad}) input_pump={pump}"
 
 
 class ForcePusher:
@@ -738,8 +780,11 @@ def _run_playback(
             _apply_command(command_term, command)
 
             if debug_every and num_steps % debug_every == 0:
+                wall_elapsed = time.perf_counter() - loop_start
+                sim_elapsed = num_steps * step_dt
                 print(
                     f"[DBG] {input_source.debug_state()} "
+                    f"realtime={sim_elapsed / max(wall_elapsed, 1.0e-9):.2f}x "
                     f"input=({state.lin_x:+.2f},{state.lin_y:+.2f},{state.ang_z:+.2f}) "
                     f"stand={stand_mode} "
                     f"target=({target[0]:+.2f},{target[1]:+.2f},{target[2]:+.2f}) "
@@ -877,6 +922,15 @@ def main() -> None:
         type=float,
         default=0.08,
         help="Radial deadzone for the gamepad sticks.",
+    )
+    parser.add_argument(
+        "--input-pump",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Drain the Kit window event queue every control step instead of waiting for the next "
+            "rendered frame. Lower input latency; disable if it interferes with Kit UI."
+        ),
     )
     parser.add_argument(
         "--keyboard-gain",
@@ -1060,6 +1114,7 @@ def main() -> None:
             mode=args_cli.input,
             deadzone=args_cli.gamepad_deadzone,
             keyboard_gain=args_cli.keyboard_gain,
+            pump_events=args_cli.input_pump,
         )
         robot: Articulation = env.unwrapped.scene["robot"]
         pusher = ForcePusher(

@@ -5,7 +5,9 @@
 
 """Tests for the merged stand/walk task configuration."""
 
+from robinion_gym.tasks.velocity import mdp
 from robinion_gym.tasks.velocity.velocity_env_cfg import (
+    RobinionFullRangeEnvCfg,
     RobinionPushRecoveryEnvCfg,
     RobinionVelocityEnvCfg,
     RobinionWalkInPlaceEnvCfg,
@@ -38,14 +40,56 @@ def test_merged_task_has_stand_walk_mode():
     assert step_length.params["std"] > 0.0
 
 
-def test_from_scratch_push_curriculum_is_slow():
-    """From-scratch training needs a long unperturbed window and a slow push ramp."""
+def test_straight_line_drift_penalties_are_configured():
+    """The broad tracking kernels need dedicated penalties for small lateral and yaw drift."""
+    cfg = RobinionVelocityEnvCfg()
+
+    for name, func in (
+        ("pen_straight_line_drift", mdp.straight_line_drift),
+        ("pen_straight_line_yaw_drift", mdp.straight_line_yaw_drift),
+    ):
+        term = getattr(cfg.rewards, name)
+        assert term.func is func
+        assert term.weight < 0.0
+        assert term.params["command_name"] == "base_velocity"
+        assert term.params["push_event_name"] == "push_robot"
+        assert 0.0 < term.params["straight_threshold"] < 0.1
+        assert term.params["yaw_threshold"] > 0.0
+        assert term.params["command_threshold"] > 0.0
+
+
+def test_full_range_variant_pins_the_play_envelope():
+    """A resumed fine-tune should not spend hundreds of seconds re-ramping the command range."""
+    cfg = RobinionFullRangeEnvCfg()
+    cmd = cfg.commands.base_velocity
+
+    assert cmd.ranges is cmd.limit_ranges
+    assert cmd.initial_level == 1.0
+    assert cfg.rewards.pen_commanded_speed_error.weight < 0.0
+
+
+def test_commanded_speed_tracking_is_configured():
+    """The speed curriculum must reach the play range, and persistent under-speed must be penalized."""
+    cfg = RobinionVelocityEnvCfg()
+    term = cfg.rewards.pen_commanded_speed_error
+
+    assert cfg.commands.base_velocity.good_err_threshold >= 0.25
+    assert term.func is mdp.commanded_speed_tracking
+    assert term.weight < 0.0
+    assert term.params["command_name"] == "base_velocity"
+    assert term.params["push_event_name"] == "push_robot"
+    assert 0.0 < term.params["command_threshold"] < 0.2
+    assert 0.0 < term.params["deadband"] < term.params["command_threshold"]
+
+
+def test_from_scratch_push_curriculum_caps_at_10k_level():
+    """From-scratch training needs a long unperturbed window and a cap at the 10k push level."""
     cfg = RobinionVelocityEnvCfg()
     ramp = cfg.curriculum.push_velocity_ramp
 
-    assert ramp.params["start_step"] == 48000
-    assert ramp.params["end_step"] == 300000
-    assert ramp.params["final_range"] == {"x": (-0.4, 0.4), "y": (-0.4, 0.4)}
+    assert ramp.params["start_step"] == 48 * 3000
+    assert ramp.params["end_step"] == 48 * 10000
+    assert ramp.params["final_range"] == {"x": (-0.2333, 0.2333), "y": (-0.2333, 0.2333)}
 
 
 def test_push_recovery_cfg_uses_full_commands_and_recovery_gating():
@@ -62,6 +106,7 @@ def test_push_recovery_cfg_uses_full_commands_and_recovery_gating():
     for term_name in (
         "rew_stand_still",
         "rew_stand_init_pose",
+        "pen_base_position_drift",
         "pen_stand_feet_air",
         "pen_ankle_deviation",
         "pen_ankle_vel",
@@ -73,6 +118,25 @@ def test_push_recovery_cfg_uses_full_commands_and_recovery_gating():
     ):
         term = getattr(cfg.rewards, term_name)
         assert term.params["push_event_name"] == "push_robot"
+
+
+def test_base_position_drift_is_critic_only():
+    """The accumulated position penalty must be visible to the critic, not the actor."""
+    cfg = RobinionVelocityEnvCfg()
+    term = cfg.rewards.pen_base_position_drift
+
+    assert term.func is mdp.base_position_drift_l1
+    assert term.weight < 0.0
+    assert term.params["command_name"] == "base_velocity"
+    assert term.params["push_event_name"] == "push_robot"
+    assert term.params["deadband"] > 0.0
+    assert cfg.commands.base_velocity.push_event_name == "push_robot"
+    assert cfg.commands.base_velocity.position_filter_time_constant > 0.0
+
+    assert "base_lin_pos" in cfg.observations.critic.__dict__
+    assert "base_ang_pos" in cfg.observations.critic.__dict__
+    assert "base_lin_pos" not in cfg.observations.actor.__dict__
+    assert "base_ang_pos" not in cfg.observations.actor.__dict__
 
 
 def test_walk_in_place_is_zero_velocity_specialization():

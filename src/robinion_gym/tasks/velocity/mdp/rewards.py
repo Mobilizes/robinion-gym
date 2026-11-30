@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 
 from isaaclab.managers import ManagerTermBase, SceneEntityCfg
 from isaaclab.utils.math import euler_xyz_from_quat, quat_apply, wrap_to_pi
+
+from .utils import push_recovery_mask
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -19,6 +21,8 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv, ManagerBasedRLEnv
     from isaaclab.managers import RewardTermCfg
     from isaaclab.sensors import ContactSensor
+
+    from .commands.velocity_command import UniformLevelVelocityCommand
 
 
 def _gait_mode_mask(env: ManagerBasedRLEnv, command_name: str | None) -> torch.Tensor:
@@ -30,29 +34,6 @@ def _gait_mode_mask(env: ManagerBasedRLEnv, command_name: str | None) -> torch.T
     if command_name is None:
         return torch.ones(env.num_envs, device=env.device)
     return (env.command_manager.get_command(command_name)[:, 0] > 0.5).float()
-
-
-def _push_recovery_mask(env: ManagerBasedRLEnv, event_name: str | None) -> torch.Tensor:
-    """Return the per-environment push-recovery mask, or all-false when unavailable.
-
-    The push event exposes ``recovery_mask`` while a push is active and for a short settle window
-    afterwards. Posture and ankle shaping terms multiply their value by ``1 - mask`` so the policy
-    may take a recovery step or brace with its ankles instead of being pulled back into the
-    standing pose during the disturbance.
-    """
-    no_mask = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
-    if event_name is None:
-        return no_mask
-    try:
-        func = env.event_manager.get_term_cfg(event_name).func
-    except (KeyError, ValueError):
-        return no_mask
-    mask = getattr(func, "recovery_mask", None)
-    # The event manager may not have instantiated the class term yet; ``getattr`` on the class
-    # returns the property descriptor rather than a tensor in that case.
-    if not isinstance(mask, torch.Tensor):
-        return no_mask
-    return mask
 
 
 def joint_pos_target_l2(
@@ -86,7 +67,7 @@ def joint_deviation_l2(
     )
     value = torch.sum(torch.square(deviation), dim=-1)
     if push_event_name is not None:
-        value = value * (~_push_recovery_mask(env, push_event_name)).float()
+        value = value * (~push_recovery_mask(env, push_event_name)).float()
     return value
 
 
@@ -105,7 +86,7 @@ def joint_deviation_l1_gated(
     )
     value = torch.sum(torch.abs(deviation), dim=-1)
     if push_event_name is not None:
-        value = value * (~_push_recovery_mask(env, push_event_name)).float()
+        value = value * (~push_recovery_mask(env, push_event_name)).float()
     return value
 
 
@@ -122,7 +103,7 @@ def joint_vel_l2_gated(
         torch.square(asset.data.joint_vel.torch[:, asset_cfg.joint_ids]), dim=-1
     )
     if push_event_name is not None:
-        value = value * (~_push_recovery_mask(env, push_event_name)).float()
+        value = value * (~push_recovery_mask(env, push_event_name)).float()
     return value
 
 
@@ -148,7 +129,7 @@ def feet_slide_gated(
     body_vel = asset.data.body_lin_vel_w.torch[:, asset_cfg.body_ids, :2]
     value = torch.sum(body_vel.norm(dim=-1) * contacts, dim=1)
     if push_event_name is not None:
-        value = value * (~_push_recovery_mask(env, push_event_name)).float()
+        value = value * (~push_recovery_mask(env, push_event_name)).float()
     return value
 
 
@@ -245,7 +226,7 @@ class stand_still_drift(ManagerTermBase):
         error = torch.sum(torch.square(self._filtered_vel), dim=-1)
         value = standing.float() * torch.exp(-error / std**2)
         if push_event_name is not None:
-            value = value * (~_push_recovery_mask(env, push_event_name)).float()
+            value = value * (~push_recovery_mask(env, push_event_name)).float()
         return value
 
     def reset(self, env_ids: Sequence[int] | None = None) -> None:
@@ -253,6 +234,224 @@ class stand_still_drift(ManagerTermBase):
         env_ids = slice(None) if env_ids is None else env_ids
         self._filtered_vel[env_ids] = 0.0
         self._standing[env_ids] = False
+
+
+class _StraightLineDriftBase(ManagerTermBase):
+    """Shared low-pass filter for a base-velocity component while walking straight.
+
+    The tracking kernels are exponential and deliberately broad, so a small persistent velocity
+    error costs almost nothing per step. That is enough for PPO to keep a gait that tracks the
+    dominant command but slowly crabs sideways or curves away from its heading. This term
+    low-pass filters the velocity error, so the per-step oscillation of a symmetric gait averages
+    out and only the net drift is penalized.
+
+    The term is active only when the command asks for straight travel (``|cmd_y|`` below
+    ``straight_threshold``, the planar command norm above ``command_threshold``, and ``|cmd_yaw|``
+    below ``yaw_threshold``). Sideways, diagonal, and turning commands are handled by the regular
+    velocity-tracking rewards. The filter restarts when the command enters the straight-travel
+    window and on episode reset.
+
+    Subclasses implement :meth:`_drift_error` to select the tracked component.
+
+    Args:
+        command_name: Name of the command term providing the velocity command.
+        asset_cfg: The articulation whose base velocity is tracked.
+        time_constant: Time constant (s) of the low-pass filter. Must be well above the gait
+            period so the per-step oscillation is averaged out; around 1 s works for the 0.4 s
+            gait clock.
+        straight_threshold: Maximum ``|cmd_y|`` (m/s) for the command to count as straight.
+        yaw_threshold: Maximum ``|cmd_yaw|`` (rad/s) for the command to count as straight, so
+            turning commands are left to the angular-velocity tracking reward.
+        command_threshold: Minimum planar command norm (m/s) for the term to be active, so
+            standing and walk-in-place commands are left to the standing terms.
+        push_event_name: Optional push event whose recovery mask disables the penalty while the
+            robot is being shoved, so its recovery motion is not penalized as drift.
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        self._asset: Articulation = env.scene[cfg.params["asset_cfg"].name]
+        self._filtered_error = torch.zeros(env.num_envs, device=env.device)
+        self._active = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+
+    def _drift_error(self, command: torch.Tensor) -> torch.Tensor:
+        """Return the per-environment velocity error whose slowly varying part is drift."""
+        raise NotImplementedError
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        command_name: str,
+        asset_cfg: SceneEntityCfg,
+        time_constant: float = 1.0,
+        straight_threshold: float = 0.02,
+        yaw_threshold: float = 0.05,
+        command_threshold: float = 0.05,
+        push_event_name: str | None = None,
+    ) -> torch.Tensor:
+        command = env.command_manager.get_command(command_name)
+        cmd_xy = command[:, :2]
+        straight = (
+            (torch.abs(cmd_xy[:, 1]) <= straight_threshold)
+            & (torch.norm(cmd_xy, dim=-1) > command_threshold)
+            & (torch.abs(command[:, 2]) <= yaw_threshold)
+        )
+        # restart the filter when the command enters the straight-travel window
+        self._filtered_error[straight & ~self._active] = 0.0
+        alpha = min(env.step_dt / time_constant, 1.0)
+        error = self._drift_error(command)
+        self._filtered_error = torch.where(
+            straight,
+            self._filtered_error + alpha * (error - self._filtered_error),
+            self._filtered_error,
+        )
+        self._active = straight
+
+        value = straight.float() * torch.abs(self._filtered_error)
+        if push_event_name is not None:
+            value = value * (~push_recovery_mask(env, push_event_name)).float()
+        return value
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        super().reset(env_ids)
+        env_ids = slice(None) if env_ids is None else env_ids
+        self._filtered_error[env_ids] = 0.0
+        self._active[env_ids] = False
+
+
+class straight_line_drift(_StraightLineDriftBase):
+    """Penalize the slowly varying lateral velocity while walking straight.
+
+    A small persistent sideways velocity is almost free under the broad linear-velocity tracking
+    kernel, which lets PPO keep a gait that tracks the forward command but slowly crabs to one
+    side. The filtered lateral velocity isolates that net drift from the per-step oscillation of
+    the gait. See :class:`_StraightLineDriftBase` for the gating and filter behavior.
+    """
+
+    def _drift_error(self, command: torch.Tensor) -> torch.Tensor:
+        return self._asset.data.root_lin_vel_b.torch[:, 1] - command[:, 1]
+
+
+class straight_line_yaw_drift(_StraightLineDriftBase):
+    """Penalize the slowly varying yaw rate while walking straight.
+
+    A small persistent yaw rate costs almost nothing under the broad angular-velocity tracking
+    kernel, so the robot can walk forward while slowly curving away from its heading. The filtered
+    yaw-rate error isolates that heading drift from the yaw oscillation of the gait. See
+    :class:`_StraightLineDriftBase` for the gating and filter behavior.
+    """
+
+    def _drift_error(self, command: torch.Tensor) -> torch.Tensor:
+        return self._asset.data.root_ang_vel_b.torch[:, 2] - command[:, 2]
+
+
+class commanded_speed_tracking(ManagerTermBase):
+    """Penalize persistent under- or over-speed relative to the planar command.
+
+    The exponential tracking kernel is deliberately broad so that the per-step velocity ripple of
+    a walking gait does not dominate the reward. That also makes a persistent speed deficit cheap:
+    the policy can settle at roughly 60% of the commanded speed and still collect most of the
+    tracking reward. This term low-pass filters the speed error along the commanded direction, so
+    only the slowly varying deficit is penalized while the gait oscillation is averaged out.
+
+    The error is the commanded planar speed minus the projection of the base velocity on the
+    commanded direction. It is zero when the robot moves at the commanded speed in the commanded
+    direction, positive when it under-speeds, and negative when it over-speeds. A small deadband
+    ignores tracking noise below ``deadband``. The term is inactive for standing and walk-in-place
+    commands, and the filter restarts when the command becomes active and on episode reset.
+
+    Args:
+        command_name: Name of the command term providing the velocity command.
+        asset_cfg: The articulation whose base velocity is tracked.
+        time_constant: Time constant (s) of the low-pass filter. Must be well above the gait
+            period so the per-step oscillation is averaged out; around 1 s works for the 0.4 s
+            gait clock.
+        command_threshold: Minimum planar command norm (m/s) for the term to be active.
+        deadband: Speed error (m/s) ignored before the penalty starts.
+        push_event_name: Optional push event whose recovery mask disables the penalty while the
+            robot is being shoved, so its recovery motion is not penalized as a tracking failure.
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        self._asset: Articulation = env.scene[cfg.params["asset_cfg"].name]
+        self._filtered_error = torch.zeros(env.num_envs, device=env.device)
+        self._active = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        command_name: str,
+        asset_cfg: SceneEntityCfg,
+        time_constant: float = 1.0,
+        command_threshold: float = 0.1,
+        deadband: float = 0.02,
+        push_event_name: str | None = None,
+    ) -> torch.Tensor:
+        command = env.command_manager.get_command(command_name)
+        cmd_xy = command[:, :2]
+        cmd_norm = torch.norm(cmd_xy, dim=-1)
+        active = cmd_norm > command_threshold
+        direction = cmd_xy / torch.clamp(cmd_norm.unsqueeze(-1), min=1.0e-6)
+        speed_along = torch.sum(self._asset.data.root_lin_vel_b.torch[:, :2] * direction, dim=-1)
+        error = cmd_norm - speed_along
+
+        # restart the filter when the command enters the active window
+        self._filtered_error[active & ~self._active] = 0.0
+        alpha = min(env.step_dt / time_constant, 1.0)
+        self._filtered_error = torch.where(
+            active,
+            self._filtered_error + alpha * (error - self._filtered_error),
+            self._filtered_error,
+        )
+        self._active = active
+
+        value = active.float() * torch.clamp(torch.abs(self._filtered_error) - deadband, min=0.0)
+        if push_event_name is not None:
+            value = value * (~push_recovery_mask(env, push_event_name)).float()
+        return value
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        super().reset(env_ids)
+        env_ids = slice(None) if env_ids is None else env_ids
+        self._filtered_error[env_ids] = 0.0
+        self._active[env_ids] = False
+
+
+def base_position_drift_l1(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    deadband: float = 0.0,
+    push_event_name: str | None = None,
+) -> torch.Tensor:
+    """Penalize accumulated planar position drift with an L1 (absolute) kernel.
+
+    The velocity command term integrates the commanded body velocity into an anchored planar
+    reference and low-pass filters the difference between that reference and the actual base
+    position in the anchor heading frame. The reward is the L1 norm of the filtered error, so a
+    persistent velocity bias that the broad tracking kernels barely notice becomes an accumulating
+    cost while the per-step gait oscillation is averaged out. The reference and its filter are
+    frozen while the push-recovery mask is active; when the window ends, the reference is shifted
+    by the base displacement gained inside it. The shove is therefore not charged as drift, but it
+    does not reset accumulated drift either.
+
+    The reference rotates with the measured heading, so heading-tracking errors stay with the
+    angular-velocity terms and do not leak into the position penalty.
+
+    Args:
+        env: The environment instance.
+        command_name: Name of the velocity command term that owns the position reference.
+        deadband: Position error (m) ignored before the penalty starts. Leaves small tracking
+            errors to the velocity-tracking terms instead of fighting them.
+        push_event_name: Optional push event whose recovery mask disables the penalty while the
+            robot is being shoved, so its recovery motion is not penalized as drift.
+    """
+    command_term = cast("UniformLevelVelocityCommand", env.command_manager.get_term(command_name))
+    error = command_term.filtered_position_error_b
+    value = torch.clamp(torch.sum(torch.abs(error), dim=-1) - deadband, min=0.0)
+    if push_event_name is not None:
+        value = value * (~push_recovery_mask(env, push_event_name)).float()
+    return value
 
 
 def stand_init_pose_l1(
@@ -301,7 +500,7 @@ def stand_init_pose_l1(
         standing = torch.zeros(env.num_envs, device=env.device)
     value = standing * reward
     if push_event_name is not None:
-        value = value * (~_push_recovery_mask(env, push_event_name)).float()
+        value = value * (~push_recovery_mask(env, push_event_name)).float()
     return value
 
 
@@ -647,7 +846,7 @@ def stand_feet_air(
         standing = torch.zeros(env.num_envs, device=env.device)
     value = standing * (~is_contact).float().sum(dim=-1)
     if push_event_name is not None:
-        value = value * (~_push_recovery_mask(env, push_event_name)).float()
+        value = value * (~push_recovery_mask(env, push_event_name)).float()
     return value
 
 
@@ -817,5 +1016,5 @@ def feet_distance(
         gate = torch.clip(1.0 - torch.abs(cmd_y) / full_gate_vel, min=0.0, max=1.0)
         value = value * gate
     if push_event_name is not None:
-        value = value * (~_push_recovery_mask(env, push_event_name)).float()
+        value = value * (~push_recovery_mask(env, push_event_name)).float()
     return value

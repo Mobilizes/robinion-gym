@@ -106,7 +106,9 @@ default, and the gamepad sticks keep their analog strength, so a partial stick d
 smaller velocity. Releasing an axis stops it immediately instead of coasting on the filter tail. Keyboard state is
 tracked from key events and cleared when the Kit window loses focus, so a key released elsewhere cannot leave the
 robot walking. Input is not gated on window focus, which keeps keyboard control working through remote-desktop and
-livestream clients. Raise `--gamepad-deadzone` if a worn stick does not return to center.
+livestream clients. The control loop pumps the Kit window event queue every 200 Hz step instead of waiting for the next
+rendered frame, so input does not inherit the 50 Hz render cadence; pass `--no-input-pump` to disable that if it
+interferes with Kit UI. Raise `--gamepad-deadzone` if a worn stick does not return to center.
 
 ```bash
 # Latest checkpoint; the script opens the Kit window because input needs it
@@ -164,8 +166,8 @@ script also sets `--episode-length-s` to effectively infinity by default, so onl
 smaller value to restore periodic time-out resets. The viewport follows the robot from a close third-person view by
 default; pass `--no-follow-camera` to free-orbit. Keyboard and gamepad both work at the same time; focus the Kit window
 for input to reach the simulation. Pass `--debug-input` to print the keyboard state (window focus, tracked and polled
-held bindings), normalized input, target, and filtered command every 0.1 s, which shows whether a key combination
-reaches Kit.
+held bindings), normalized input, target, filtered command, and the playback real-time ratio every 0.1 s, which shows
+whether a key combination reaches Kit and whether the loop is keeping up with wall-clock time.
 
 Playback skips the task's reward terms because inference does not use them, which keeps the 200 Hz control loop close to
 real time. For the crispest response pass `--command-smoothing 0`. If the log warns that playback is running below real
@@ -209,9 +211,103 @@ The converged checkpoint has an exploration std near its floor, so `--std 0.3` r
 without it the policy can stay at its old standstill instead of discovering the walk mode. The
 padded checkpoint starts at iteration 0, so the full `max_iterations` budget applies to
 fine-tuning. From-scratch training is supported too: the push curriculum now holds the shove off
-for ~3000 iterations and ramps to the full ±1 m/s range over the next ~12000, so the policy first
-learns standing and walking without disturbances. Shorten that ramp only when warm-starting from a
-walking checkpoint.
+for ~3000 iterations, ramps to a capped ±0.233 m/s range by ~10000, and holds that shove for the
+rest of the run. The cap is the level the latest from-scratch checkpoint had reached at iteration
+10k, before the stronger push began costing walk survival. Shorten that ramp only when
+warm-starting from a walking checkpoint.
+
+### Walking straight without lateral or angular drift
+
+The robot and task are left-right symmetric, but PPO does not know that. With a fixed seed and an
+exactly symmetric reset, it can settle into a stable asymmetric gait: the forward command is
+tracked, but the robot slowly crabs to one side or curves away from its heading. The PPO runner
+therefore augments every batch with mirrored observations and actions (`mdp/symmetry.py`), and two
+low-pass drift penalties run only while the command asks for straight travel:
+`pen_straight_line_drift` filters the lateral base velocity, and `pen_straight_line_yaw_drift`
+filters the base yaw rate. The filters average out the per-step gait oscillation, so only the net
+sideways velocity or heading drift is penalized; the broad tracking kernels barely notice those
+small persistent errors on their own.
+
+These changes need a fresh run or a long fine-tune; they do not retroactively repair a converged
+asymmetric checkpoint. Reopen exploration when fine-tuning, otherwise the policy stays at its
+`0.1` std floor and keeps the old gait. The current checkpoint already has the gait-mode input,
+so keep the observation width unchanged with `--extra-obs 0`:
+
+```bash
+uv run python scripts/pad_checkpoint_obs.py \
+    --checkpoint logs/rsl_rl/robinion_velocity/2026-11-25_02-01-00/model_16200.pt \
+    --output logs/rsl_rl/robinion_velocity/model_16200_std0.3.pt \
+    --extra-obs 0 --std 0.3
+```
+
+On the pre-fix checkpoints a straight 0.4 m/s command still curves: `2026-11-25_15-16-01/model_9900.pt`
+accumulates about 0.7 rad of yaw in 20 s, and `2026-11-25_02-01-00/model_16200.pt` about 1.9 rad,
+with the forward speed sagging below the command. The drift is slow enough that the tracking
+kernels barely distinguish it from the gait oscillation, which is why the filtered terms are
+needed. The exact amount depends on the randomization draw, so treat the speed cap below as a
+stopgap rather than a calibration:
+
+```bash
+./isaaclab.sh -p scripts/play_control.py --checkpoint latest --max-lin-vel-x 0.4
+```
+
+### Reaching the commanded speed
+
+The broad tracking kernel also hides a persistent speed deficit. A fixed-command rollout of
+`2026-11-25_15-16-01/model_9900.pt` reached about 0.10, 0.22, and 0.38 m/s for commands of 0.2, 0.4,
+and 0.6 m/s, so the gait tracked roughly 60% of the request. The curriculum made it worse: at
+`good_err_threshold=0.15` m/s the level fell whenever the policy was asked to go faster than it
+could track, so it settled near 0.3 m/s and never trained on the range that play mode exposes.
+`pen_commanded_speed_error` low-pass filters the speed error along the commanded direction, and the
+curriculum threshold is now 0.3 m/s so the level can climb to the full play range.
+
+Fine-tune with the full range from the first step, because the command level is runtime state and
+is not stored in the checkpoint; a resumed run otherwise restarts at level 0. The
+`RobinionGym-Velocity-Robinion-FullRange` variant pins the sampled ranges to the play-mode limits,
+so no Hydra override is needed:
+
+```bash
+uv run python scripts/pad_checkpoint_obs.py \
+    --checkpoint logs/rsl_rl/robinion_velocity/2026-11-25_15-16-01/model_9900.pt \
+    --output logs/rsl_rl/robinion_velocity/model_9900_std0.3.pt \
+    --extra-obs 0 --std 0.3
+
+./isaaclab.sh train --task RobinionGym-Velocity-Robinion-FullRange --num_envs 4096 \
+    --checkpoint logs/rsl_rl/robinion_velocity/model_9900_std0.3.pt
+```
+
+### Following the commanded odometry
+
+The velocity-tracking rewards are local in time, so a small persistent velocity error can leave a
+position offset that no term sees. The velocity command term now maintains an anchored planar
+reference by integrating the commanded body velocity, and `pen_base_position_drift` charges the L1
+distance between that reference and the actual base position. The error is low-pass filtered with
+`position_filter_time_constant` (1 s by default) so the per-step gait oscillation is averaged out,
+matching the existing drift terms. The reference is anchored at episode reset. During the
+push-recovery window the reference and its filter are frozen; when the window ends, the reference
+is shifted by the base displacement gained inside it. The shove is therefore not charged as drift,
+but pre-push drift is not reset either. A `0.02 m` deadband leaves small tracking errors to the
+existing velocity terms.
+
+The reference rotates with the measured heading, so heading-tracking errors stay with the
+angular-velocity terms and do not leak into the position error. The critic observes the same
+filtered error as `base_lin_pos` and the anchored yaw displacement as `base_ang_pos`; the actor
+deliberately does not receive either. This is a privileged critic signal that improves the value
+estimate without making deployment depend on a global position estimate.
+
+Because the two terms are appended to the critic group, a checkpoint trained before them has a
+critic first layer that is three columns too narrow. Pad it with the critic-only option (the actor
+width must stay unchanged):
+
+```bash
+uv run python scripts/pad_checkpoint_obs.py \
+    --checkpoint logs/rsl_rl/robinion_velocity/<run>/model_<iteration>.pt \
+    --output logs/rsl_rl/robinion_velocity/<run>/model_position-critic.pt \
+    --extra-obs 0 --extra-critic-obs 3 --std 0.3
+
+./isaaclab.sh train --task RobinionGym-Velocity-Robinion \
+    --checkpoint logs/rsl_rl/robinion_velocity/<run>/model_position-critic.pt
+```
 
 `RobinionGym-WalkInPlace-Robinion` is a zero-velocity specialization of the same task: the
 velocity ranges are zero, so walk mode means walking in place and the robot never translates.

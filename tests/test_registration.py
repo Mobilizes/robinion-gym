@@ -23,6 +23,11 @@ def test_task_registrations():
             "env_cfg_entry_point": "robinion_gym.tasks.velocity.velocity_env_cfg:RobinionWalkInPlaceEnvCfg",
             "default_agent": "rsl_rl",
         },
+        "RobinionGym-Velocity-Robinion-FullRange": {
+            "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
+            "env_cfg_entry_point": "robinion_gym.tasks.velocity.velocity_env_cfg:RobinionFullRangeEnvCfg",
+            "default_agent": "rsl_rl",
+        },
         "RobinionGym-Velocity-Robinion-PushRecovery": {
             "entry_point": "isaaclab.envs:ManagerBasedRLEnv",
             "env_cfg_entry_point": "robinion_gym.tasks.velocity.velocity_env_cfg:RobinionPushRecoveryEnvCfg",

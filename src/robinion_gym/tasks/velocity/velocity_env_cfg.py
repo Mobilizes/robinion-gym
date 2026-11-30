@@ -156,6 +156,14 @@ class CommandsCfg:
         heading_command=False,
         debug_vis=True,
         gait_command_name="gait_mode",
+        push_event_name="push_robot",
+        position_filter_time_constant=1.0,
+        # The policy's broad tracking kernel can settle at roughly 60% of the commanded speed
+        # without losing much reward. A tight threshold then lowers the level before the policy
+        # ever experiences the high-speed commands, locking the curriculum near 0.3 m/s. Allow
+        # more error so the level can reach the play range; pen_commanded_speed_error supplies
+        # the fine-grained speed pressure.
+        good_err_threshold=0.3,
         ranges=mdp.UniformLevelVelocityCommandCfg.Ranges(
             lin_vel_x=(-0.3, 0.3), lin_vel_y=(-0.15, 0.15), ang_vel_z=(-0.2, 0.2)
         ),
@@ -226,19 +234,27 @@ class ObservationsCfg:
         gait_mode = ObsTerm(
             func=mdp.generated_commands, params={"command_name": "gait_mode"}
         )
+        # Privileged measurements of the anchored planar reference error, appended last so
+        # ``scripts/pad_checkpoint_obs.py`` can widen an older critic input with zeros. The actor
+        # deliberately does not receive them: the policy cannot condition on accumulated drift,
+        # but the value function can predict the position-drift reward.
+        base_lin_pos = ObsTerm(func=mdp.base_lin_pos, params={"command_name": "base_velocity"})
+        base_ang_pos = ObsTerm(func=mdp.base_ang_pos, params={"command_name": "base_velocity"})
 
     # privileged observations
     critic: CriticCfg = CriticCfg()
 
 
 # Push strength (base velocity change, m/s) used in training: the curriculum ramps from no push up
-# to this range. The event default is kept on the same value so a rollout without the curriculum
-# (play mode, tests) never shoves the robot harder than the policy was trained for. With the ~8 kg
-# robot, 0.4 m/s over the 0.2 s push is about 16 N. Note that play_control's manual push defaults
-# to 2.5 * mass = 0.5 m/s (about 20 N); pass --push-force 16 to reproduce the training shove.
+# to this range. The cap is the level the latest from-scratch run had reached at iteration 10k
+# (0.4 m/s * 7/12); beyond it the shove overwhelmed the walking gait and survival dropped. The event
+# default is kept on the same value so a rollout without the curriculum (play mode, tests) never
+# shoves the robot harder than the policy was trained for. With the ~8 kg robot, 0.2333 m/s over the
+# 0.2 s push is about 9 N. Note that play_control's manual push defaults to 2.5 * mass = 0.5 m/s
+# (about 20 N); pass --push-force 9 to reproduce the training shove.
 _PUSH_VELOCITY_RANGE: dict[str, tuple[float, float]] = {
-    "x": (-0.4, 0.4),
-    "y": (-0.4, 0.4),
+    "x": (-0.2333, 0.2333),
+    "y": (-0.2333, 0.2333),
 }
 
 
@@ -388,16 +404,67 @@ class RewardsCfg:
         params={"command_name": "base_velocity", "std": math.sqrt(0.25)},
     )
 
+    pen_straight_line_drift = RewTerm(
+        func=mdp.straight_line_drift,
+        weight=-2.0,
+        params={
+            "command_name": "base_velocity",
+            "asset_cfg": SceneEntityCfg("robot"),
+            "time_constant": 1.0,
+            "straight_threshold": 0.02,
+            "yaw_threshold": 0.05,
+            "command_threshold": 0.05,
+            "push_event_name": "push_robot",
+        },
+    )
+
+    pen_straight_line_yaw_drift = RewTerm(
+        func=mdp.straight_line_yaw_drift,
+        weight=-2.0,
+        params={
+            "command_name": "base_velocity",
+            "asset_cfg": SceneEntityCfg("robot"),
+            "time_constant": 1.0,
+            "straight_threshold": 0.02,
+            "yaw_threshold": 0.05,
+            "command_threshold": 0.05,
+            "push_event_name": "push_robot",
+        },
+    )
+
+    pen_commanded_speed_error = RewTerm(
+        func=mdp.commanded_speed_tracking,
+        weight=-2.5,
+        params={
+            "command_name": "base_velocity",
+            "asset_cfg": SceneEntityCfg("robot"),
+            "time_constant": 1.0,
+            "command_threshold": 0.1,
+            "deadband": 0.02,
+            "push_event_name": "push_robot",
+        },
+    )
+
+    # The velocity penalties above are local in time, so they cannot see position that has already
+    # accumulated. The command term integrates the commanded body velocity into an anchored planar
+    # reference; this L1 term charges the remaining distance from it. The reference and its filter
+    # are frozen during push recovery, then shifted by the push displacement so the shove is not
+    # charged while accumulated drift is preserved. The deadband leaves small tracking errors to
+    # the velocity terms.
+    pen_base_position_drift = RewTerm(
+        func=mdp.base_position_drift_l1,
+        weight=-1.0,
+        params={
+            "command_name": "base_velocity",
+            "deadband": 0.02,
+            "push_event_name": "push_robot",
+        },
+    )
+
     rew_alive = RewTerm(func=mdp.is_alive, weight=0.5)
 
-    # Falling ends the episode; without a direct cost the policy can trade a short unstable
-    # episode for a higher instantaneous tracking reward. Keep this moderate so standing
-    # still is still worse than walking.
     pen_termination = RewTerm(func=mdp.is_terminated, weight=-20.0)
 
-    # Explicitly reward holding the base still when the linear command is zero. Without this,
-    # the zero-command standing environments alone are too weak a signal and the policy keeps
-    # stepping.
     rew_stand_still = RewTerm(
         func=mdp.stand_still_drift,
         weight=0.75,
@@ -410,14 +477,9 @@ class RewardsCfg:
         },
     )
 
-    # Standing also means holding the init pose, not just avoiding base drift: without this the
-    # policy can stand in an arbitrary stance (one foot forward, a wide stance, or a deep crouch)
-    # and still collect the drift reward. The L1 kernel pulls on small deviations instead of
-    # fading out like an L2 kernel, and the heavy weight makes the init pose the dominant standing
-    # behavior. The term is gated on the stand/walk mode, so it is zero while walking.
     rew_stand_init_pose = RewTerm(
         func=mdp.stand_init_pose_l1,
-        weight=10.0,
+        weight=5.0,
         params={
             "gait_command_name": "gait_mode",
             "std": 0.5,
@@ -426,27 +488,6 @@ class RewardsCfg:
         },
     )
 
-    # rew_feet_flat_contact = RewTerm(
-    #     func=mdp.feet_flat_contact,
-    #     weight=0.5,
-    #     params={
-    #         "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*foot.*"),
-    #         "asset_cfg": SceneEntityCfg("robot", body_names=".*foot.*"),
-    #         "period": 0.4,
-    #         "offset": [0.0, 0.5],
-    #         "swing_center": 0.25,
-    #         "swing_period": 0.4,
-    #         "force_threshold": 5.0,
-    #     },
-    # )
-
-    # rew_feet_flat = RewTerm(
-    #     func=mdp.feet_flat,
-    #     weight=1.0,
-    #     params={"asset_cfg": SceneEntityCfg("robot", body_names=".*foot.*")},
-    # )
-
-    # Make standing strictly cheaper than stepping while the mode is stand.
     pen_stand_feet_air = RewTerm(
         func=mdp.stand_feet_air,
         weight=-0.5,
@@ -456,16 +497,6 @@ class RewardsCfg:
             "push_event_name": "push_robot",
         },
     )
-
-    # rew_feet_air_time = RewTerm(
-    #     func=mdp.feet_air_time_positive_biped,
-    #     weight=1.0,
-    #     params={
-    #         "command_name": "base_velocity",
-    #         "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*foot.*"),
-    #         "threshold": 0.4,
-    #     },
-    # )
 
     rew_feet_gait = RewTerm(
         func=mdp.feet_gait,
@@ -480,10 +511,6 @@ class RewardsCfg:
         },
     )
 
-    # The swing term alone only enforces *when* a foot is airborne, so a leg can stay up and
-    # trail behind while the other leg carries the body. Reward support-phase contact so a
-    # symmetric walk (one foot planted while the other swings, with double support) scores
-    # better than a running or split-stance gait.
     rew_feet_stance = RewTerm(
         func=mdp.feet_stance,
         weight=2.0,
@@ -584,23 +611,6 @@ class RewardsCfg:
             "push_event_name": "push_robot",
         },
     )
-    # pen_arm_vel = RewTerm(
-    #     func=mdp.joint_vel_l2,
-    #     weight=-0.003,
-    #     params={
-    #         "asset_cfg": SceneEntityCfg("robot", joint_names=".*elbow.*|.*shoulder.*")
-    #     },
-    # )
-    # pen_foot_vel = RewTerm(
-    #     func=mdp.joint_vel_l2,
-    #     weight=-0.1,
-    #     params={"asset_cfg": SceneEntityCfg("robot", joint_names=".*_foot.*")},
-    # )
-    # pen_foot_acc = RewTerm(
-    #     func=mdp.joint_acc_l2,
-    #     weight=-0.05,
-    #     params={"asset_cfg": SceneEntityCfg("robot", joint_names=".*_foot.*")},
-    # )
     pen_joint_deviation_torso = RewTerm(
         func=mdp.joint_deviation_l1_gated,
         weight=-5.0,
@@ -626,11 +636,8 @@ class RewardsCfg:
         },
     )
     pen_dof_joint_pos = RewTerm(func=mdp.joint_pos_limits, weight=-10.0)
-    # pen_termination = RewTerm(func=mdp.is_terminated, weight=-50.0)
     pen_flat_orientation = RewTerm(func=mdp.base_rp_l1, weight=-10.0)
 
-    # Contact-rich randomization makes sliding and twisted foot placement much cheaper to exploit,
-    # so these shaping terms are weighted above the original -1.0.
     pen_feet_slide = RewTerm(
         func=mdp.feet_slide_gated,
         weight=-3.0,
@@ -719,19 +726,22 @@ class TerminationsCfg:
 class CurriculumCfg:
     """Curriculum terms for the MDP."""
 
-    # Stage the push disturbance: the full shove arrives before the policy can recover from it
-    # (every episode then ends at its first push), so start with no shove and ramp linearly to the
-    # trained range. The ramp is keyed on environment steps: 48 steps = 1 iteration, so 240000
-    # steps is ~5000 iterations to reach the full shove. Progress is logged under
-    # "Curriculum/push_velocity_ramp".
+    # Stage the push disturbance: the full shove arrives before a from-scratch policy can recover
+    # from it (every episode then ends at its first push), so start with no shove and ramp slowly
+    # to the capped range. The ramp is keyed on environment steps: 48 steps = 1 iteration, so
+    # 144000 steps is ~3000 iterations of unperturbed gait learning and 480000 steps is ~10000
+    # iterations to reach the capped shove. That cap is the strength the latest run had at
+    # iteration 10000, so the first 10000 iterations reproduce the push trajectory that still
+    # walked; the remaining ~10000 iterations hold there instead of growing to the shove that
+    # broke survival. Progress is logged under "Curriculum/push_velocity_ramp".
     push_velocity_ramp = CurrTerm(
         func=mdp.push_velocity_range_ramp,
         params={
             "event_name": "push_robot",
             "initial_range": {"x": (-0.0, 0.0), "y": (-0.0, 0.0)},
             "final_range": dict(_PUSH_VELOCITY_RANGE),
-            "start_step": 48000,
-            "end_step": 300000,
+            "start_step": 144000,
+            "end_step": 480000,
         },
     )
 
@@ -788,6 +798,24 @@ class RobinionVelocityEnvCfg(ManagerBasedRLEnvCfg):
                 push_ramp.params["final_range"]
             )
         self.curriculum.push_velocity_ramp = None
+
+
+@configclass
+class RobinionFullRangeEnvCfg(RobinionVelocityEnvCfg):
+    """Fine-tuning variant that trains on the full play-mode command envelope from step one.
+
+    The command-range level is runtime state and is not stored in the RSL-RL checkpoint, so a
+    resumed run otherwise restarts at level 0 and spends hundreds of seconds re-ramping before it
+    sees the 0.4-0.6 m/s commands that play mode exposes. This variant pins the sampled ranges to
+    ``limit_ranges`` (the same envelope play mode uses) and sets ``initial_level`` to match.
+    """
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        cmd = self.commands.base_velocity
+        # Assign the same object so the level interpolation stays constant at the full range.
+        cmd.ranges = cmd.limit_ranges
+        cmd.initial_level = 1.0
 
 
 @configclass

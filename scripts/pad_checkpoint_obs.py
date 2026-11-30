@@ -5,21 +5,32 @@
 
 """Append zero-initialized observation inputs to an RSL-RL checkpoint.
 
-The stand/walk command adds a one-element gait-mode input to the end of the actor and critic
-observation vectors, so a checkpoint trained before that command has first-layer weights that
-are one column too narrow. This script pads those columns with zeros, which makes the policy
-ignore the new input until fine-tuning learns to use it. The matching Adam state is padded too,
-so the checkpoint can be resumed with or without ``--resume_optimizer_state``.
+New observation terms are appended to the end of an observation group, so a checkpoint trained
+before them has first-layer weights that are too few columns wide. This script pads those columns
+with zeros, which makes the network ignore the new inputs until fine-tuning learns to use them.
+The matching Adam state is padded too, so the checkpoint can be resumed with or without
+``--resume_optimizer_state``.
+
+``--extra-obs`` widens both the actor and the critic, which is what a term added to both groups
+needs. ``--extra-critic-obs`` widens the critic only, for privileged observations such as the
+anchored base position error.
 
 .. code-block:: bash
 
+    # Add the stand/walk bit to both groups.
     uv run python scripts/pad_checkpoint_obs.py \
         --checkpoint logs/rsl_rl/robinion_velocity/walk-v6.1/model_19999.pt \
         --output logs/rsl_rl/robinion_velocity/walk-v6.1-gait-mode.pt \
         --std 0.3
 
+    # Add the two critic-only position terms (base_lin_pos + base_ang_pos, 3 values).
+    uv run python scripts/pad_checkpoint_obs.py \
+        --checkpoint logs/rsl_rl/robinion_velocity/walk-v6.1-gait-mode.pt \
+        --output logs/rsl_rl/robinion_velocity/walk-v6.1-position-critic.pt \
+        --extra-obs 0 --extra-critic-obs 3 --std 0.3
+
     ./isaaclab.sh train --task RobinionGym-Velocity-Robinion \
-        --checkpoint logs/rsl_rl/robinion_velocity/walk-v6.1-gait-mode.pt
+        --checkpoint logs/rsl_rl/robinion_velocity/walk-v6.1-position-critic.pt
 """
 
 from __future__ import annotations
@@ -45,7 +56,13 @@ def main() -> None:
         "--extra-obs",
         type=int,
         default=1,
-        help="Number of observation dimensions appended at the end of the policy input.",
+        help=("Number of observation dimensions appended at the end of both the actor and critic inputs."),
+    )
+    parser.add_argument(
+        "--extra-critic-obs",
+        type=int,
+        default=0,
+        help=("Additional observation dimensions appended at the end of the critic input only, on top of --extra-obs."),
     )
     parser.add_argument(
         "--iteration",
@@ -65,6 +82,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.extra_obs < 0:
         parser.error("--extra-obs must be non-negative")
+    if args.extra_critic_obs < 0:
+        parser.error("--extra-critic-obs must be non-negative")
     if args.std is not None and args.std <= 0.0:
         parser.error("--std must be positive")
 
@@ -73,11 +92,15 @@ def main() -> None:
     critic = checkpoint["critic_state_dict"]
 
     old_to_new: dict[int, int] = {}
-    for name, state in (("actor", actor), ("critic", critic)):
+    for name, state, extra in (
+        ("actor", actor, args.extra_obs),
+        ("critic", critic, args.extra_obs + args.extra_critic_obs),
+    ):
         weight = state["mlp.0.weight"]
         old_dim = weight.shape[1]
-        new_dim = old_dim + args.extra_obs
-        state["mlp.0.weight"] = _pad_last_input(weight, args.extra_obs)
+        new_dim = old_dim + extra
+        if extra > 0:
+            state["mlp.0.weight"] = _pad_last_input(weight, extra)
         old_to_new[old_dim] = new_dim
         print(f"{name}: {old_dim} -> {new_dim} observation inputs")
 
@@ -95,8 +118,10 @@ def main() -> None:
             for key in ("exp_avg", "exp_avg_sq"):
                 value = state.get(key)
                 if value is not None and value.ndim == 2 and value.shape[1] in old_to_new:
-                    state[key] = _pad_last_input(value, old_to_new[value.shape[1]] - value.shape[1])
-                    num_padded += 1
+                    extra = old_to_new[value.shape[1]] - value.shape[1]
+                    if extra > 0:
+                        state[key] = _pad_last_input(value, extra)
+                        num_padded += 1
         print(f"optimizer: padded {num_padded} state tensors")
 
     checkpoint["iter"] = args.iteration
