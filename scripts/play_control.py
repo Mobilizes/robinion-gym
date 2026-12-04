@@ -626,20 +626,39 @@ def _create_runner(env: RslRlVecEnvWrapper, agent_cfg: RslRlBaseRunnerCfg, resum
     return runner.get_inference_policy(device=str(env.unwrapped.device))
 
 
-def _sym_limit(bounds: tuple[float, float]) -> float:
-    """Return the largest magnitude of a symmetric command range."""
-    return max(abs(bounds[0]), abs(bounds[1]))
+def _axis_limits(bounds: tuple[float, float], override: float | None) -> tuple[float, float]:
+    """Return the ``(negative, positive)`` command limits for one axis.
+
+    The trained range can be asymmetric (forward commands are faster than backward ones), so the
+    default must preserve both bounds instead of using the larger magnitude in both directions.
+    """
+    if override is not None:
+        return -abs(override), abs(override)
+    return float(bounds[0]), float(bounds[1])
 
 
 def _command_limits(term, args_cli: argparse.Namespace) -> torch.Tensor:
-    """Build the per-axis command limits from the task config and CLI overrides."""
+    """Build the per-axis, per-direction command limits from the task config and CLI overrides."""
     ranges = getattr(term.cfg, "limit_ranges", None) or term.cfg.ranges
     limits = [
-        args_cli.max_lin_vel_x if args_cli.max_lin_vel_x is not None else _sym_limit(ranges.lin_vel_x),
-        args_cli.max_lin_vel_y if args_cli.max_lin_vel_y is not None else _sym_limit(ranges.lin_vel_y),
-        args_cli.max_ang_vel_z if args_cli.max_ang_vel_z is not None else _sym_limit(ranges.ang_vel_z),
+        _axis_limits(ranges.lin_vel_x, args_cli.max_lin_vel_x),
+        _axis_limits(ranges.lin_vel_y, args_cli.max_lin_vel_y),
+        _axis_limits(ranges.ang_vel_z, args_cli.max_ang_vel_z),
     ]
-    return torch.tensor(limits, device=term.device)
+    return torch.tensor(limits, device=term.device, dtype=torch.float)
+
+
+def _scale_command(command: torch.Tensor, limits: torch.Tensor) -> torch.Tensor:
+    """Map normalized ``[-1, 1]`` input to the per-direction command limits.
+
+    Args:
+        command: Normalized command axes, shape ``(3,)``.
+        limits: ``(negative, positive)`` limits per axis, shape ``(3, 2)``.
+
+    Returns:
+        The command in physical units, shape ``(3,)``.
+    """
+    return torch.where(command >= 0.0, command * limits[:, 1], command * -limits[:, 0])
 
 
 def _apply_command(term, command: torch.Tensor) -> None:
@@ -771,7 +790,10 @@ def _run_playback(
             if stand_mode:
                 target = torch.zeros_like(command)
             else:
-                target = torch.tensor([state.lin_x, state.lin_y, state.ang_z], device=command.device) * limits
+                target = _scale_command(
+                    torch.tensor([state.lin_x, state.lin_y, state.ang_z], device=command.device),
+                    limits,
+                )
             alpha = 1.0 - math.exp(-step_dt / smoothing) if smoothing > 0.0 else 1.0
             command += alpha * (target - command)
             # Stopping must not wait for the low-pass tail. Snap a released axis to zero so a
@@ -963,19 +985,22 @@ def main() -> None:
         "--max-lin-vel-x",
         type=float,
         default=None,
-        help="Forward/backward command limit in m/s. Defaults to the task's trained limit.",
+        help=(
+            "Symmetric forward/backward command limit in m/s. Defaults to the task's trained "
+            "per-direction limits."
+        ),
     )
     parser.add_argument(
         "--max-lin-vel-y",
         type=float,
         default=None,
-        help="Strafe command limit in m/s. Defaults to the task's trained limit.",
+        help="Symmetric strafe command limit in m/s. Defaults to the task's trained per-direction limits.",
     )
     parser.add_argument(
         "--max-ang-vel-z",
         type=float,
         default=None,
-        help="Turn command limit in rad/s. Defaults to the task's trained limit.",
+        help="Symmetric turn command limit in rad/s. Defaults to the task's trained per-direction limits.",
     )
     parser.add_argument(
         "--episode-length-s",

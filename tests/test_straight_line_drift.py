@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Unit tests for the straight-line drift penalties."""
+"""Unit tests for the filtered velocity-tracking drift penalties."""
 
 from __future__ import annotations
 
@@ -36,12 +36,15 @@ class _Scene(dict):
 def _make_term(
     command: torch.Tensor,
     term_type=straight_line_drift,
+    forward_velocity: float = 0.3,
     lateral_velocity: float = 0.0,
     yaw_velocity: float = 0.0,
 ):
     asset = SimpleNamespace(
         data=SimpleNamespace(
-            root_lin_vel_b=SimpleNamespace(torch=torch.tensor([[0.3, lateral_velocity, 0.0]])),
+            root_lin_vel_b=SimpleNamespace(
+                torch=torch.tensor([[forward_velocity, lateral_velocity, 0.0]])
+            ),
             root_ang_vel_b=SimpleNamespace(torch=torch.tensor([[0.0, 0.0, yaw_velocity]])),
         )
     )
@@ -68,7 +71,7 @@ def _run(term, env, steps: int = 1000):
     return value
 
 
-def test_lateral_velocity_is_filtered_for_straight_commands():
+def test_lateral_error_is_filtered_for_forward_commands():
     term, env = _make_term(
         command=torch.tensor([[0.4, 0.0, 0.0]]),
         lateral_velocity=0.05,
@@ -82,7 +85,18 @@ def test_lateral_velocity_is_filtered_for_straight_commands():
     assert torch.allclose(value, torch.tensor([0.0]), atol=1.0e-3)
 
 
-def test_yaw_rate_is_filtered_for_straight_commands():
+def test_lateral_error_is_perpendicular_to_the_command_direction():
+    """Sideways travel should penalize a persistent forward error, not the commanded speed."""
+    term, env = _make_term(
+        command=torch.tensor([[0.0, -0.4, 0.0]]),
+        forward_velocity=0.05,
+        lateral_velocity=-0.4,
+    )
+    value = _run(term, env)
+    assert torch.isclose(value, torch.tensor([0.05]), atol=3.0e-3)
+
+
+def test_yaw_error_is_filtered_while_walking():
     term, env = _make_term(
         command=torch.tensor([[0.4, 0.0, 0.0]]),
         term_type=straight_line_yaw_drift,
@@ -97,8 +111,8 @@ def test_yaw_rate_is_filtered_for_straight_commands():
     assert torch.allclose(value, torch.tensor([0.0]), atol=1.0e-3)
 
 
-def test_yaw_penalty_tracks_the_command_during_a_slow_turn():
-    """A commanded yaw rate is not drift, even when it is inside the straight-travel gate."""
+def test_yaw_penalty_tracks_the_command_during_a_turn():
+    """A commanded yaw rate is not drift."""
     term, env = _make_term(
         command=torch.tensor([[0.4, 0.0, 0.04]]),
         term_type=straight_line_yaw_drift,
@@ -108,18 +122,25 @@ def test_yaw_penalty_tracks_the_command_during_a_slow_turn():
     assert torch.allclose(value, torch.tensor([0.0]), atol=3.0e-3)
 
 
-def test_penalties_are_inactive_for_sideways_and_standing_commands():
-    for command in (
-        torch.tensor([[0.4, 0.1, 0.0]]),  # diagonal / sideways travel
-        torch.tensor([[0.4, 0.0, 0.2]]),  # turning command
-        torch.tensor([[0.0, 0.0, 0.0]]),  # stand or walk in place
-    ):
-        for term_type in (straight_line_drift, straight_line_yaw_drift):
-            term, env = _make_term(
-                command=command,
-                term_type=term_type,
-                lateral_velocity=0.05,
-                yaw_velocity=0.08,
-            )
-            value = _run(term, env, steps=1)
-            assert torch.isclose(value, torch.tensor([0.0]))
+def test_penalty_is_inactive_for_a_stationary_command():
+    for term_type in (straight_line_drift, straight_line_yaw_drift):
+        term, env = _make_term(
+            command=torch.tensor([[0.0, 0.0, 0.0]]),
+            term_type=term_type,
+            lateral_velocity=0.05,
+            yaw_velocity=0.08,
+        )
+        value = _run(term, env, steps=1)
+        assert torch.isclose(value, torch.tensor([0.0]))
+
+
+def test_filter_restarts_when_the_command_direction_changes():
+    """The signed perpendicular axis flips with the command, so the old error must not leak."""
+    command = torch.tensor([[0.4, 0.0, 0.0]])
+    term, env = _make_term(command=command, lateral_velocity=0.05)
+    _run(term, env)
+
+    # Backward travel flips the perpendicular axis: the same body +y velocity is now negative.
+    env.command_manager._command = torch.tensor([[-0.4, 0.0, 0.0]])
+    value = _run(term, env, steps=1)
+    assert torch.isclose(value, torch.tensor([0.0]), atol=1.0e-3)

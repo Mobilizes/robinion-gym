@@ -294,7 +294,7 @@ wheels = [
 [[package]]
 name = "better-actuator-models"
 version = "1.0.2"
-source = { editable = "../move_actuator/bam-xseries" }
+source = { editable = "../bam-xseries" }
 dependencies = [
     { name = "colorama" },
     { name = "numpy" },
@@ -3894,7 +3894,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "better-actuator-models", editable = "../move_actuator/bam-xseries" },
+    { name = "better-actuator-models", editable = "../bam-xseries" },
     { name = "isaaclab-dev", extras = ["isaacsim"], marker = "extra == 'isaacsim'", editable = "../../IsaacLab" },
     { name = "isaaclab-dev", extras = ["ov"], marker = "extra == 'ov'", editable = "../../IsaacLab" },
     { name = "isaaclab-dev", extras = ["ovphysx"], marker = "extra == 'ovphysx'", editable = "../../IsaacLab" },

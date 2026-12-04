@@ -17,8 +17,8 @@ HUMANOID_ASSETS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".
 # Actuator model
 ##
 # The robot uses Isaac Lab's Newton-native BAM servo model with the identified fits in the sibling
-# ``move_actuator/bam-xseries`` checkout: ``params/xh540/m6.json`` for the XH540-W270 joints,
-# ``params/xm540/m6.json`` for the XM540-W270 joints, and ``params/xm430/m6.json`` for the
+# ``bam-xseries`` checkout: ``params/xh540/m5.json`` for the XH540-W270 joints,
+# ``params/xm540/m5.json`` for the XM540-W270 joints, and ``params/xm430/m5.json`` for the
 # XM430-W350 joints. The joint-to-servo map follows ``SERVO_JOINTS`` in MPC_Humanoid's
 # ``robots/robonion_params.py``.
 #
@@ -28,7 +28,7 @@ HUMANOID_ASSETS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".
 # parallel.
 #
 # The fits' ``q_offset`` is a bench calibration offset and is not part of the servo model. Their
-# identified ``command_delay`` (1.26-4.03 ms) is mapped to the 1-3 physics-step lag configured
+# identified ``command_delay`` (2.46-3.08 ms) is mapped to the 1-3 physics-step lag configured
 # below. The fits do not identify a firmware current limit, so ``max_current`` is zero, which
 # disables the limiter as in BAM's bench model.
 #
@@ -39,15 +39,19 @@ HUMANOID_ASSETS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".
 _BAM_ERROR_GAIN = (4096.0 / (2.0 * math.pi)) / (128.0 * 885.0)
 
 
+_BAM_CHECKOUT_RELATIVE_PATHS = (Path("bam-xseries"), Path("move_actuator") / "bam-xseries")
+
+
 def _find_bam_params(relative_path: str) -> Path:
-    """Return an identified BAM parameter file from the sibling ``move_actuator`` checkout."""
+    """Return an identified BAM parameter file from the sibling ``bam-xseries`` checkout."""
     for parent in Path(__file__).resolve().parents:
-        candidate = parent / "move_actuator" / "bam-xseries" / "params" / relative_path
-        if candidate.is_file():
-            return candidate
+        for checkout in _BAM_CHECKOUT_RELATIVE_PATHS:
+            candidate = parent / checkout / "params" / relative_path
+            if candidate.is_file():
+                return candidate
     raise FileNotFoundError(
-        f"BAM parameter file not found: move_actuator/bam-xseries/params/{relative_path}\n"
-        "Make the sibling 'move_actuator/bam-xseries' checkout available to robinion_gym."
+        f"BAM parameter file not found: bam-xseries/params/{relative_path}\n"
+        "Make the sibling 'bam-xseries' checkout available to robinion_gym."
     )
 
 
@@ -81,14 +85,14 @@ def _load_bam_fit(relative_path: str) -> tuple[BamMotorCfg, float]:
     return motor, float(data["armature"])
 
 
-_XH540_M6_MOTOR, _XH540_ARMATURE = _load_bam_fit("xh540/m6.json")
-"""XH540-W270 ``m6`` fit from ``move_actuator/bam-xseries/params/xh540/m6.json``."""
+_XH540_M5_MOTOR, _XH540_ARMATURE = _load_bam_fit("xh540/m5.json")
+"""XH540-W270 ``m5`` fit from ``bam-xseries/params/xh540/m5.json``."""
 
-_XM540_M6_MOTOR, _XM540_ARMATURE = _load_bam_fit("xm540/m6.json")
-"""XM540-W270 ``m6`` fit from ``move_actuator/bam-xseries/params/xm540/m6.json``."""
+_XM540_M5_MOTOR, _XM540_ARMATURE = _load_bam_fit("xm540/m5.json")
+"""XM540-W270 ``m5`` fit from ``bam-xseries/params/xm540/m5.json``."""
 
-_XM430_M6_MOTOR, _XM430_ARMATURE = _load_bam_fit("xm430/m6.json")
-"""XM430-W350 ``m6`` fit from ``move_actuator/bam-xseries/params/xm430/m6.json``."""
+_XM430_M5_MOTOR, _XM430_ARMATURE = _load_bam_fit("xm430/m5.json")
+"""XM430-W350 ``m5`` fit from ``bam-xseries/params/xm430/m5.json``."""
 
 
 def _parallel_servo_motor(motor: BamMotorCfg, count: int) -> BamMotorCfg:
@@ -121,12 +125,12 @@ def _parallel_servo_motor(motor: BamMotorCfg, count: int) -> BamMotorCfg:
     )
 
 
-_XH540_M6_DUAL_MOTOR = _parallel_servo_motor(_XH540_M6_MOTOR, 2)
+_XH540_M5_DUAL_MOTOR = _parallel_servo_motor(_XH540_M5_MOTOR, 2)
 """Two XH540-W270 servos driving one joint (front thighs and knees)."""
 
 #: Per-environment command latency and supply-voltage spread used for actuator domain randomization.
-#: The identified command delays are 1.26 ms (XH540), 4.03 ms (XM540), and 1.59 ms (XM430): 0.5, 1.6,
-#: and 0.6 physics steps at the task's 400 Hz rate. 1-3 steps covers the servo and bus jitter seen on
+#: The identified command delays are 2.46 ms (XH540), 2.75 ms (XM540), and 3.08 ms (XM430): 0.98, 1.10,
+#: and 1.23 physics steps at the task's 400 Hz rate. 1-3 steps covers the servo and bus jitter seen on
 #: hardware. The lag is held for 100 physics steps (0.25 s) with a 50% resample chance, so it changes
 #: on the timescale of a gait rather than every physics step.
 _BAM_MIN_DELAY = 1
@@ -196,7 +200,7 @@ _XM430_PEAK_TORQUE = {name: 4.8 for name in _XM430_JOINTS}
 ##
 # Armature
 ##
-# Reflected rotor inertia identified with each motor fit: 0.0357, 0.0274, and 0.0099 kg·m^2 for the
+# Reflected rotor inertia identified with each motor fit: 0.0340, 0.0369, and 0.0088 kg·m^2 for the
 # XH540-W270, XM540-W270, and XM430-W350. The prior in config/actuators.yaml is 0.038 for all three
 # servo models, so the new fits are lighter, the 430 most of all. Joints driven by two servos in
 # parallel carry twice the single-servo value. It is added to the joint-space inertia to stabilize
@@ -270,7 +274,7 @@ ROBINION_CFG = ArticulationCfg(
     actuators={
         "legs": BamActuatorCfg(
             joint_names_expr=_LEG_SINGLE_SERVO_JOINTS,
-            motor=_XH540_M6_MOTOR,
+            motor=_XH540_M5_MOTOR,
             kp_fw=800.0,
             vin=14.8,
             vin_range=_BAM_VIN_RANGE,
@@ -284,7 +288,7 @@ ROBINION_CFG = ArticulationCfg(
         ),
         "legs_dual_servo": BamActuatorCfg(
             joint_names_expr=_LEG_DUAL_SERVO_JOINTS,
-            motor=_XH540_M6_DUAL_MOTOR,
+            motor=_XH540_M5_DUAL_MOTOR,
             kp_fw=800.0,
             vin=14.8,
             vin_range=_BAM_VIN_RANGE,
@@ -310,7 +314,7 @@ ROBINION_CFG = ArticulationCfg(
         ),
         "xm540": BamActuatorCfg(
             joint_names_expr=_XM540_JOINTS,
-            motor=_XM540_M6_MOTOR,
+            motor=_XM540_M5_MOTOR,
             kp_fw=800.0,
             vin=14.8,
             vin_range=_BAM_VIN_RANGE,
@@ -324,7 +328,7 @@ ROBINION_CFG = ArticulationCfg(
         ),
         "xm430": BamActuatorCfg(
             joint_names_expr=_XM430_JOINTS,
-            motor=_XM430_M6_MOTOR,
+            motor=_XM430_M5_MOTOR,
             kp_fw=800.0,
             vin=14.8,
             vin_range=_BAM_VIN_RANGE,

@@ -165,10 +165,10 @@ class CommandsCfg:
         # the fine-grained speed pressure.
         good_err_threshold=0.3,
         ranges=mdp.UniformLevelVelocityCommandCfg.Ranges(
-            lin_vel_x=(-0.3, 0.3), lin_vel_y=(-0.15, 0.15), ang_vel_z=(-0.2, 0.2)
+            lin_vel_x=(-0.3, 0.4), lin_vel_y=(-0.15, 0.15), ang_vel_z=(-0.25, 0.25)
         ),
         limit_ranges=mdp.UniformLevelVelocityCommandCfg.Ranges(
-            lin_vel_x=(-0.6, 0.6), lin_vel_y=(-0.3, 0.3), ang_vel_z=(-0.4, 0.4)
+            lin_vel_x=(-0.6, 0.8), lin_vel_y=(-0.3, 0.3), ang_vel_z=(-0.5, 0.5)
         ),
     )
 
@@ -181,8 +181,6 @@ class ObservationsCfg:
     class ActorCfg(ObsGroup):
         """Observations for actor group."""
 
-        # base_height = ObsTerm(func=mdp.base_pos_z)
-        # base_lin_vel = ObsTerm(func=mdp.base_lin_vel)
         base_ang_vel = ObsTerm(
             func=mdp.base_ang_vel, scale=0.25, noise=Unoise(n_min=-0.01, n_max=0.01)
         )
@@ -202,8 +200,6 @@ class ObservationsCfg:
             func=mdp.gait_phase, params={"period": 0.4, "offset": [0.0, 0.5]}
         )
         last_action = ObsTerm(func=mdp.last_action)
-        # Appended last so ``scripts/pad_checkpoint_obs.py`` can widen a pre-mode checkpoint's
-        # first layer without shifting the existing observation columns.
         gait_mode = ObsTerm(
             func=mdp.generated_commands, params={"command_name": "gait_mode"}
         )
@@ -234,12 +230,7 @@ class ObservationsCfg:
         gait_mode = ObsTerm(
             func=mdp.generated_commands, params={"command_name": "gait_mode"}
         )
-        # Privileged measurements of the anchored planar reference error, appended last so
-        # ``scripts/pad_checkpoint_obs.py`` can widen an older critic input with zeros. The actor
-        # deliberately does not receive them: the policy cannot condition on accumulated drift,
-        # but the value function can predict the position-drift reward.
         base_lin_pos = ObsTerm(func=mdp.base_lin_pos, params={"command_name": "base_velocity"})
-        base_ang_pos = ObsTerm(func=mdp.base_ang_pos, params={"command_name": "base_velocity"})
 
     # privileged observations
     critic: CriticCfg = CriticCfg()
@@ -404,6 +395,12 @@ class RewardsCfg:
         params={"command_name": "base_velocity", "std": math.sqrt(0.25)},
     )
 
+    # The tracking kernels are broad, so persistent lateral and yaw tracking errors are cheap and
+    # the policy can slowly crab or curve. These low-pass filtered penalties are active for every
+    # walking command, not only pure straight commands: the error is measured relative to the
+    # command, so backward, sideways, diagonal, and turning travel are all covered. Gating them to
+    # pure straight commands left them inactive for ~99% of sampled commands, so drift accumulated
+    # mostly untrained (backward travel was the worst because its command range is smaller).
     pen_straight_line_drift = RewTerm(
         func=mdp.straight_line_drift,
         weight=-2.0,
@@ -411,8 +408,6 @@ class RewardsCfg:
             "command_name": "base_velocity",
             "asset_cfg": SceneEntityCfg("robot"),
             "time_constant": 1.0,
-            "straight_threshold": 0.02,
-            "yaw_threshold": 0.05,
             "command_threshold": 0.05,
             "push_event_name": "push_robot",
         },
@@ -425,8 +420,6 @@ class RewardsCfg:
             "command_name": "base_velocity",
             "asset_cfg": SceneEntityCfg("robot"),
             "time_constant": 1.0,
-            "straight_threshold": 0.02,
-            "yaw_threshold": 0.05,
             "command_threshold": 0.05,
             "push_event_name": "push_robot",
         },
@@ -440,22 +433,6 @@ class RewardsCfg:
             "asset_cfg": SceneEntityCfg("robot"),
             "time_constant": 1.0,
             "command_threshold": 0.1,
-            "deadband": 0.02,
-            "push_event_name": "push_robot",
-        },
-    )
-
-    # The velocity penalties above are local in time, so they cannot see position that has already
-    # accumulated. The command term integrates the commanded body velocity into an anchored planar
-    # reference; this L1 term charges the remaining distance from it. The reference and its filter
-    # are frozen during push recovery, then shifted by the push displacement so the shove is not
-    # charged while accumulated drift is preserved. The deadband leaves small tracking errors to
-    # the velocity terms.
-    pen_base_position_drift = RewTerm(
-        func=mdp.base_position_drift_l1,
-        weight=-1.0,
-        params={
-            "command_name": "base_velocity",
             "deadband": 0.02,
             "push_event_name": "push_robot",
         },
@@ -654,12 +631,12 @@ class RewardsCfg:
     )
     pen_feet_yaw_mean = RewTerm(
         func=mdp.feet_yaw_mean,
-        weight=-2.0,
+        weight=-4.0,
         params={"asset_cfg": SceneEntityCfg("robot", body_names=".*foot.*")},
     )
     pen_feet_yaw_l1 = RewTerm(
         func=mdp.feet_yaw_l1,
-        weight=-1.0,
+        weight=-2.0,
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names=".*foot.*"),
             "command_name": "base_velocity",

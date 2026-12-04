@@ -41,7 +41,7 @@ def test_merged_task_has_stand_walk_mode():
 
 
 def test_straight_line_drift_penalties_are_configured():
-    """The broad tracking kernels need dedicated penalties for small lateral and yaw drift."""
+    """The broad tracking kernels need dedicated penalties for small lateral and yaw errors."""
     cfg = RobinionVelocityEnvCfg()
 
     for name, func in (
@@ -53,9 +53,12 @@ def test_straight_line_drift_penalties_are_configured():
         assert term.weight < 0.0
         assert term.params["command_name"] == "base_velocity"
         assert term.params["push_event_name"] == "push_robot"
-        assert 0.0 < term.params["straight_threshold"] < 0.1
-        assert term.params["yaw_threshold"] > 0.0
         assert term.params["command_threshold"] > 0.0
+        # The error is measured relative to the command, so the penalty must not be limited to
+        # pure straight commands: those are rare in the sampled command space and left backward
+        # travel effectively untrained.
+        assert "straight_threshold" not in term.params
+        assert "yaw_threshold" not in term.params
 
 
 def test_full_range_variant_pins_the_play_envelope():

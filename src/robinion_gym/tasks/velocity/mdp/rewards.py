@@ -236,22 +236,24 @@ class stand_still_drift(ManagerTermBase):
         self._standing[env_ids] = False
 
 
-class _StraightLineDriftBase(ManagerTermBase):
-    """Shared low-pass filter for a base-velocity component while walking straight.
+class _FilteredTrackingError(ManagerTermBase):
+    """Shared low-pass filter for a persistent base-velocity tracking error while walking.
 
     The tracking kernels are exponential and deliberately broad, so a small persistent velocity
     error costs almost nothing per step. That is enough for PPO to keep a gait that tracks the
     dominant command but slowly crabs sideways or curves away from its heading. This term
-    low-pass filters the velocity error, so the per-step oscillation of a symmetric gait averages
-    out and only the net drift is penalized.
+    low-pass filters one velocity error component, so the per-step oscillation of a symmetric gait
+    averages out and only the net error is penalized.
 
-    The term is active only when the command asks for straight travel (``|cmd_y|`` below
-    ``straight_threshold``, the planar command norm above ``command_threshold``, and ``|cmd_yaw|``
-    below ``yaw_threshold``). Sideways, diagonal, and turning commands are handled by the regular
-    velocity-tracking rewards. The filter restarts when the command enters the straight-travel
-    window and on episode reset.
+    The error is measured relative to the command, so the term is valid for every walking command
+    (forward, backward, sideways, diagonal, and turning) rather than only for straight travel.
+    Restricting it to a narrow straight-travel window left the penalty inactive for most sampled
+    commands, so backward travel in particular accumulated heading error without ever being
+    charged. The term is inactive only when the command is (near) zero, where the standing terms
+    apply. The filter restarts when the command changes and on episode reset, so the error from a
+    previous command direction does not leak into the new one.
 
-    Subclasses implement :meth:`_drift_error` to select the tracked component.
+    Subclasses implement :meth:`_drift_error` and may override :meth:`_command_norm`.
 
     Args:
         command_name: Name of the command term providing the velocity command.
@@ -259,11 +261,8 @@ class _StraightLineDriftBase(ManagerTermBase):
         time_constant: Time constant (s) of the low-pass filter. Must be well above the gait
             period so the per-step oscillation is averaged out; around 1 s works for the 0.4 s
             gait clock.
-        straight_threshold: Maximum ``|cmd_y|`` (m/s) for the command to count as straight.
-        yaw_threshold: Maximum ``|cmd_yaw|`` (rad/s) for the command to count as straight, so
-            turning commands are left to the angular-velocity tracking reward.
-        command_threshold: Minimum planar command norm (m/s) for the term to be active, so
-            standing and walk-in-place commands are left to the standing terms.
+        command_threshold: Minimum command norm for the term to be active, so standing and
+            walk-in-place commands are left to the standing terms.
         push_event_name: Optional push event whose recovery mask disables the penalty while the
             robot is being shoved, so its recovery motion is not penalized as drift.
     """
@@ -273,6 +272,11 @@ class _StraightLineDriftBase(ManagerTermBase):
         self._asset: Articulation = env.scene[cfg.params["asset_cfg"].name]
         self._filtered_error = torch.zeros(env.num_envs, device=env.device)
         self._active = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        self._last_command = torch.zeros(env.num_envs, 3, device=env.device)
+
+    def _command_norm(self, command: torch.Tensor) -> torch.Tensor:
+        """Return the command norm that gates the term."""
+        return torch.norm(command, dim=-1)
 
     def _drift_error(self, command: torch.Tensor) -> torch.Tensor:
         """Return the per-environment velocity error whose slowly varying part is drift."""
@@ -284,30 +288,25 @@ class _StraightLineDriftBase(ManagerTermBase):
         command_name: str,
         asset_cfg: SceneEntityCfg,
         time_constant: float = 1.0,
-        straight_threshold: float = 0.02,
-        yaw_threshold: float = 0.05,
         command_threshold: float = 0.05,
         push_event_name: str | None = None,
     ) -> torch.Tensor:
         command = env.command_manager.get_command(command_name)
-        cmd_xy = command[:, :2]
-        straight = (
-            (torch.abs(cmd_xy[:, 1]) <= straight_threshold)
-            & (torch.norm(cmd_xy, dim=-1) > command_threshold)
-            & (torch.abs(command[:, 2]) <= yaw_threshold)
-        )
-        # restart the filter when the command enters the straight-travel window
-        self._filtered_error[straight & ~self._active] = 0.0
+        active = self._command_norm(command) > command_threshold
+        command_changed = torch.norm(command - self._last_command, dim=-1) > 1.0e-6
+        restart = active & (~self._active | command_changed)
+        self._filtered_error[restart] = 0.0
         alpha = min(env.step_dt / time_constant, 1.0)
         error = self._drift_error(command)
         self._filtered_error = torch.where(
-            straight,
+            active,
             self._filtered_error + alpha * (error - self._filtered_error),
             self._filtered_error,
         )
-        self._active = straight
+        self._active = active
+        self._last_command.copy_(command)
 
-        value = straight.float() * torch.abs(self._filtered_error)
+        value = active.float() * torch.abs(self._filtered_error)
         if push_event_name is not None:
             value = value * (~push_recovery_mask(env, push_event_name)).float()
         return value
@@ -317,28 +316,41 @@ class _StraightLineDriftBase(ManagerTermBase):
         env_ids = slice(None) if env_ids is None else env_ids
         self._filtered_error[env_ids] = 0.0
         self._active[env_ids] = False
+        self._last_command[env_ids] = 0.0
 
 
-class straight_line_drift(_StraightLineDriftBase):
-    """Penalize the slowly varying lateral velocity while walking straight.
+class straight_line_drift(_FilteredTrackingError):
+    """Penalize the slowly varying lateral tracking error while walking.
 
-    A small persistent sideways velocity is almost free under the broad linear-velocity tracking
-    kernel, which lets PPO keep a gait that tracks the forward command but slowly crabs to one
-    side. The filtered lateral velocity isolates that net drift from the per-step oscillation of
-    the gait. See :class:`_StraightLineDriftBase` for the gating and filter behavior.
+    A small persistent velocity error perpendicular to the commanded direction is almost free
+    under the broad linear-velocity tracking kernel, which lets PPO keep a gait that tracks the
+    forward/backward command but slowly crabs to one side. The filtered perpendicular error
+    isolates that net drift from the per-step oscillation of the gait. It is active for every
+    translational command, including backward and sideways travel, and the error is signed along
+    a fixed perpendicular axis so the filter cancels the gait oscillation before the absolute
+    value is taken.
     """
 
+    def _command_norm(self, command: torch.Tensor) -> torch.Tensor:
+        return torch.norm(command[:, :2], dim=-1)
+
     def _drift_error(self, command: torch.Tensor) -> torch.Tensor:
-        return self._asset.data.root_lin_vel_b.torch[:, 1] - command[:, 1]
+        command_xy = command[:, :2]
+        command_norm = torch.norm(command_xy, dim=-1, keepdim=True)
+        direction = command_xy / torch.clamp(command_norm, min=1.0e-6)
+        perpendicular = torch.stack((-direction[:, 1], direction[:, 0]), dim=-1)
+        error_xy = self._asset.data.root_lin_vel_b.torch[:, :2] - command_xy
+        return torch.sum(error_xy * perpendicular, dim=-1)
 
 
-class straight_line_yaw_drift(_StraightLineDriftBase):
-    """Penalize the slowly varying yaw rate while walking straight.
+class straight_line_yaw_drift(_FilteredTrackingError):
+    """Penalize the slowly varying yaw-rate tracking error while walking.
 
     A small persistent yaw rate costs almost nothing under the broad angular-velocity tracking
-    kernel, so the robot can walk forward while slowly curving away from its heading. The filtered
-    yaw-rate error isolates that heading drift from the yaw oscillation of the gait. See
-    :class:`_StraightLineDriftBase` for the gating and filter behavior.
+    kernel, so the robot can walk while slowly curving away from its heading. The filtered
+    yaw-rate error isolates that heading drift from the yaw oscillation of the gait. It is active
+    for every walking command, including backward travel and commanded turns; subtracting the
+    commanded yaw rate keeps a commanded turn from being charged as drift.
     """
 
     def _drift_error(self, command: torch.Tensor) -> torch.Tensor:

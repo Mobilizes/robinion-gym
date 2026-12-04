@@ -216,17 +216,31 @@ rest of the run. The cap is the level the latest from-scratch checkpoint had rea
 10k, before the stronger push began costing walk survival. Shorten that ramp only when
 warm-starting from a walking checkpoint.
 
-### Walking straight without lateral or angular drift
+### Walking without lateral or angular drift
 
 The robot and task are left-right symmetric, but PPO does not know that. With a fixed seed and an
-exactly symmetric reset, it can settle into a stable asymmetric gait: the forward command is
-tracked, but the robot slowly crabs to one side or curves away from its heading. The PPO runner
-therefore augments every batch with mirrored observations and actions (`mdp/symmetry.py`), and two
-low-pass drift penalties run only while the command asks for straight travel:
-`pen_straight_line_drift` filters the lateral base velocity, and `pen_straight_line_yaw_drift`
-filters the base yaw rate. The filters average out the per-step gait oscillation, so only the net
-sideways velocity or heading drift is penalized; the broad tracking kernels barely notice those
-small persistent errors on their own.
+exactly symmetric reset, it can settle into a stable asymmetric gait: the command is tracked, but
+the robot slowly crabs to one side or curves away from its heading. The PPO runner therefore
+augments every batch with mirrored observations and actions (`mdp/symmetry.py`), and two low-pass
+drift penalties charge the persistent part of the tracking error: `pen_straight_line_drift`
+filters the base-velocity error perpendicular to the commanded direction, and
+`pen_straight_line_yaw_drift` filters the yaw-rate error relative to the commanded yaw rate. The
+filters average out the per-step gait oscillation, so only the net sideways velocity or heading
+drift is penalized; the broad tracking kernels barely notice those small persistent errors on
+their own.
+
+The penalties are active for every walking command, including backward, sideways, diagonal, and
+turning travel. Their errors are measured relative to the command, so a commanded turn is not
+charged as drift. An earlier version gated them to pure straight commands (``|cmd_y|`` and
+``|cmd_yaw|`` near zero); those commands are less than 1% of the sampled command space, so the
+penalty was almost never trained. Backward travel was the worst case because its command range is
+smaller and therefore sampled less often.
+
+Teleoperation uses the trained per-direction limits, so a full backward key or stick deflection
+asks for the backward limit instead of inheriting the larger forward limit. This matters when the
+deployed envelope is asymmetric (for example, forward 0.8 m/s and backward 0.5 m/s). It does not
+by itself change the learned gait: reducing the backward command is a way to hide heading drift,
+not to train it away. The drift penalties above are the training-side fix.
 
 These changes need a fresh run or a long fine-tune; they do not retroactively repair a converged
 asymmetric checkpoint. Reopen exploration when fine-tuning, otherwise the policy stays at its
